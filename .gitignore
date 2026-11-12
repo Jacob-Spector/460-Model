@@ -1,0 +1,7 @@
+.vs/
+__pycache__/
+*.pyc
+.venv/
+pheme_data/
+PHEME_veracity.tar.bz2
+pheme_threads.csv
