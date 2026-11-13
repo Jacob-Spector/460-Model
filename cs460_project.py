@@ -6,8 +6,10 @@ import re
 import sys
 import tarfile
 from pathlib import Path
-
-import pandas as pd
+# pandas wasn't working on my computer
+#import pandas as pd 
+import csv
+from collections import Counter
 
 from convert_veracity_annotations import convert_annotations
 
@@ -117,14 +119,24 @@ for source_folder in source_folders:
         "text": cleaned_text
     })
 
-
+    #old pandas/dataframe code
 # Create the dataframe AFTER the loop
-df = pd.DataFrame(data)
+#df = pd.DataFrame(data)
 
-print ("Threads parsed: ", len(df))
-print(df.head())
-print(df["label_name"].value_counts())
-print(df["veracity"].value_counts(dropna=False))
+#print ("Threads parsed: ", len(df))
+#print(df.head())
+#print(df["label_name"].value_counts())
+#print(df["veracity"].value_counts(dropna=False))
+#df.to_csv(Path(__file__).parent / "pheme_threads.csv", index=False)
 
-df.to_csv(Path(__file__).parent / "pheme_threads.csv", index=False)
+out_path = Path(__file__).parent / "pheme_threads.csv"
+fields = ["event", "thread_id", "label", "label_name", "veracity", "source_text", "text"]
+with open(out_path, "w", newline="", encoding="utf-8") as f:
+    writer = csv.DictWriter(f, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(data)
+
+print("Threads parsed:", len(data))
+print(Counter(row["label_name"] for row in data))
+print(Counter(row["veracity"] for row in data))
 print("Saved pheme_threads.csv B)")
