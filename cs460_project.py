@@ -2,6 +2,7 @@
 
 """CS 460 PROJECT - Local version (Jacob)"""
 import json
+import sklearn
 import re
 import sys
 import tarfile
