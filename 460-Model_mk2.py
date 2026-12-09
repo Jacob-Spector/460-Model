@@ -37,7 +37,6 @@ MAX_REPLY_FEATURES = 2000 #TF-IDF words kept from the replies
 MIN_EVENTS = 3 #a word must show up in at least this many training events ->
 MIN_DOCS_PER_EVENT = 2 # -> with at least this many threads each, to be kept
 USE_REPLIES = False #set False to see how much the reply features matter
-#REPLIES OFF BY DEFUALT NOW CAUSE THEY STINK AND DO NOTHING
 USE_NUMERIC = True #set false to drop the numeric features
 SEPARATE_TASKS = False #False = one shared multi-task net, true = one net per task
 
