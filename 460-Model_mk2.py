@@ -61,7 +61,7 @@ SRC_NUM = ["src_followers", "src_friends", "src_statuses", "src_verified",
 REP_NUM = ["rep_n_replies", "rep_n_users", "rep_frac_question", "rep_frac_deny",
            "rep_frac_support", "rep_frac_verified", "rep_mean_followers",
            "rep_first_delay_s", "rep_median_delay_s", "rep_duration_s", "rep_max_depth"]
-#heavy-tailed columns get log1p so a few huge accounts don't dominate
+#columns with a few GINORMOUS values (follower counts, delays, etc.) get log1p so a few huge accounts don't dominate
 LOG_COLS = {"src_followers", "src_friends", "src_statuses", "src_account_age_days",
             "src_n_urls", "src_n_mentions", "src_n_hashtags", "src_n_words", "src_n_exclaim",
             "rep_n_replies", "rep_n_users", "rep_mean_followers", "rep_first_delay_s",
@@ -82,11 +82,14 @@ reply_texts = [r["reply_text"] for r in rows]
 y_rumor = np.array([int(r["label"]) for r in rows], dtype=np.int64)
 y_ver = np.array([VERIF_IDS.get(r["veracity"], -1) for r in rows], dtype=np.int64)  # -1 = no label
 
+#safely turns a CSV cell into a float (empty or bad values become 0.0)
 def _num(v):
     try:
         return float(v)
     except (TypeError, ValueError):
         return 0.0
+#builds the mumeric feature matrix (one row per thread) and applies log1p to the columns with big values
+#standardizing happens later, per fold, using only the training events
 X_num = np.array([[_num(r[c]) for c in NUM_COLS] for r in rows], dtype=np.float64)
 for j, c in enumerate(NUM_COLS):
     if c in LOG_COLS:
@@ -97,8 +100,11 @@ print("Rumors with a veracity label:", int((y_ver >= 0).sum()), "of", int(y_rumo
 print(f"Features: replies={USE_REPLIES} numeric={USE_NUMERIC} separate_tasks={SEPARATE_TASKS}")
 
 #Feature building
+#fits TF-IDF on training text only, then keeps only words that appear in at least MIN_EVENTS (currently 3) different training events
+#these events must have MIN_DOCS_PER_EVENT threads each. 
+#Words tied to one event can't transfer to an unseen event, so dropping them reduces memorizing
+#Returns the fitted vectorizer and the column indexes to keep
 def fit_text_block(train_texts, train_events, max_features):
-    #TF-IDF fit on training text only, then keep only words that appear in severa different events, eords tied to a single event (names, places) can't transfer.
     vec = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
     X = vec.fit_transform(train_texts)
     present = (X > 0).tocsr()
@@ -114,21 +120,25 @@ def fit_text_block(train_texts, train_events, max_features):
         keep = keep[np.argsort(-doc_freq[keep])[:max_features]]
     return vec, np.sort(keep)
 
+#rarer classes get bigger loss weights, so the model doesn't just predict the majority class
+#mmissing classes get 1 so nothing divides by 0.
 def class_weights(labels, n_classes):
-    #rarer classes get bigger weights, mmissing classes get 1 so nothing divides by 0.
     counts = np.bincount(labels[labels >= 0], minlength=n_classes).astype(np.float32)
     w = np.ones(n_classes, dtype=np.float32)
     present = counts > 0
     w[present] = counts[present].sum() / (present.sum() * counts[present])
     return torch.tensor(w)
 #Model
+#small feed-forward net with a shared trunk and two output heads
+#rumor head: 2 classes (non-rumor/rumor). veracity head: 3 classes (false/true/umnverified)
 class MultiTaskNet(nn.Module):
     def __init__(self, n_features):
         super().__init__()
         #Shared trunk -> compressed summary of the thread. Each head reads that summary.
         self.trunk = nn.Sequential(
-            nn.Dropout(0.2),                 #light input dropout: stops leaning on single words
+            nn.Dropout(0.2), #light input dropout: randomly hides some inptu features so it stops leaning on single words
             nn.Linear(n_features, HIDDEN),
+            #two hiddenlayers with ReLU and dropout, ending in a compressed summary of the thread
             nn.ReLU(),
             nn.Dropout(DROPOUT),
             nn.Linear(HIDDEN, EMBED),
@@ -136,11 +146,12 @@ class MultiTaskNet(nn.Module):
         )
         self.rumor_head = nn.Linear(EMBED, 2)
         self.ver_head = nn.Linear(EMBED, 3)
-
+    #runs the shared trunk once, then returns both heads raw scores as rumor_out and ver_out
     def forward(self, x):
         h = self.trunk(x)
         return self.rumor_head(h), self.ver_head(h)
-
+#combine the two task losses, use_rumor/use_ver let one function serve the whole net and the separate-task nets if thats on
+#Veracity loss only counts the rumor threads (label >= 0 ), since non-rumprs have none
 def compute_loss(rumor_out, ver_out, yr, yv, rumor_fn, ver_fn, use_rumor, use_ver):
     loss = 0.0
     if use_rumor:
@@ -150,7 +161,9 @@ def compute_loss(rumor_out, ver_out, yr, yv, rumor_fn, ver_fn, use_rumor, use_ve
         if mask.any():
             loss = loss + VER_LOSS_WEIGHT * ver_fn(ver_out[mask], yv[mask])
     return loss
-
+#trains on e network and returns it with how many epochs it ran
+#validation loss is checked on each epoch and training stops after PATIENCE epochs without any improvement
+#then the weights fromn the best performing epoch are restored
 def train_net(xtr, yr_tr, yv_tr, xva, yr_va, yv_va, use_rumor, use_ver, seed):
     torch.manual_seed(seed)
     if not use_rumor: #veracity-only net: train on rumor threads only
@@ -192,19 +205,19 @@ def train_net(xtr, yr_tr, yv_tr, xva, yr_va, yv_va, use_rumor, use_ver, seed):
     model.load_state_dict(best_state)
     model.eval()
     return model, epochs_run
-
+#turns the net's raw scores into probabilities (softmax) as numpy arrays for both heads
 def probs(model, x):
     with torch.no_grad():
         ro, vo = model(x)
     return torch.softmax(ro, 1).numpy(), torch.softmax(vo, 1).numpy()
-
+#Chooses one whole mid-sized training event (with at least SMALL_EVENT threads) becomes the validation set
+#Early stopping then reflects on a different event, like the final test
 def pick_val_event(train_idx):
-    #one whole mid-sized training event becomes the validation set
     ev, cnt = np.unique(events[train_idx], return_counts=True)
     order = np.argsort(-cnt)
     cands = [ev[i] for i in order if cnt[i] >= SMALL_EVENT] or [ev[order[0]]]
     return cands[len(cands) // 2]
-
+#tries rumor-probability cutoffs from 0.3 to 0.7 and returns the one with the best macro-F1 on the validation event
 def best_threshold(p_rumor, y_true):
     best_t, best_f = 0.5, -1.0
     for t in np.arange(0.30, 0.71, 0.05):
@@ -214,6 +227,8 @@ def best_threshold(p_rumor, y_true):
     return best_t
 
 #1 fold
+#runs  one LOEO fold: holds out an event for testing , one for validation, trains on the rest
+#all feature fitting (TF-IDF, vocabulary filter, scaler) uses the training events only, so nothing leaks
 def run_fold(held_out):
     test_idx = np.where(events == held_out)[0]
     train_all = np.where(events != held_out)[0]
@@ -230,6 +245,8 @@ def run_fold(held_out):
         blocks.append(("rep", rep_vec, rep_keep, reply_texts))
     scaler = StandardScaler().fit(X_num[tr_idx]) if USE_NUMERIC else None
 
+    #turns a set of thread indexes into the final input matrix: source TF-IDF, reply TF-IDF (if on),
+    #and scaled numeric features (if on). Scaled values are clipped to +/-5 to tame outliers
     def build(idx):
         parts = [vec.transform([src[i] for i in idx])[:, keep].toarray() for _, vec, keep, src in blocks]
         if USE_NUMERIC:
@@ -244,6 +261,8 @@ def run_fold(held_out):
 
     #neural net ensemble
     pr_te, pv_te, pr_va, epochs = [], [], [], []
+    #trains N_SEEDS networks (5 right now) with different seeds and averages their probabilities
+    #this helpst o reduce the run-to-run randomness of a small network on small data
     for s in range(N_SEEDS):
         seed = SEED + s
         if SEPARATE_TASKS:
@@ -262,6 +281,7 @@ def run_fold(held_out):
     mlp_ver = pv_te.argmax(1)
 
     #logistic regression baseline (same features)
+    # like iwth the above, veracity model is trained on rumor threads only
     #check if we're actually doing anything!
     lr_r = LogisticRegression(C=LR_C, class_weight="balanced", max_iter=2000).fit(x_tr, y_rumor[tr_idx])
     has_v = y_ver[tr_idx] >= 0
@@ -272,7 +292,8 @@ def run_fold(held_out):
         "preds": {"mlp": (mlp_rumor, mlp_ver),
                   "logreg": (lr_r.predict(x_te), lr_v.predict(x_te))},
     }
-
+#accuracy and macro-F1 for one event. Macro-F1 averages the classes equally,so rare classes count as much as common ones
+#veracity is scored on  rumor threads only
 def score(idx, rumor_pred, ver_pred):
     yr, yv = y_rumor[idx], y_ver[idx]
     out = {"rumor_acc": accuracy_score(yr, rumor_pred),
@@ -287,6 +308,7 @@ def score(idx, rumor_pred, ver_pred):
     return out
 
 #Run all the folds
+#runs every event as the held-out test set, largest event first, and prints the fold's scores
 all_events = sorted(set(events), key=lambda e: -int((events == e).sum()))
 results = []
 for ev in all_events:
@@ -300,6 +322,8 @@ for ev in all_events:
     print(f"   mlp avg epochs {res['epochs']:.1f}, rumor threshold {res['thr']:.2f}")
 
 #give the summary
+#table fro each event, then pooled results (all held-out predictions scored together), then the mean over
+#events with at least SMALL_EVENT trheads. Pooled scoring keeps tiny events (like ebola-essien, which ahs only 14 events) from skewing results
 for name in ["mlp", "logreg"]:
     print("\n\n" + "=" * 78)
     print(f"MODEL: {name}")
@@ -326,6 +350,8 @@ for name in ["mlp", "logreg"]:
     print(f" rumor macro-F1     {np.mean([r['scores'][name]['rumor_f1'] for r in big]):.3f}")
     print(f" veracity macro-F1  {np.nanmean([r['scores'][name]['ver_f1'] for r in big]):.3f}")
 
+#saves one row per model per event to loeo_results_v2.csv. 
+#Rename or copy the file between runs so it doesn't get overwritten by the current run!!!
 with open(OUT_PATH, "w", newline="", encoding="utf-8") as f:
     w = csv.writer(f)
     w.writerow(["model", "event", "threads", "rumors", "rumor_acc", "rumor_macro_f1",

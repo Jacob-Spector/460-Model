@@ -27,7 +27,8 @@ EXTRACT_PATH = Path(__file__).parent / "pheme_data"
 #Hashtag text like #charliehebdo identifies the event, which lets a model memoriz events instead of learning things that transfer. False = replace hashtags with a token.
 KEEP_HASHTAG_TEXT = False
 
-#words that show up when people deny/support/ question a claim
+#words that might show up when people deny/support/ question a claim
+#These are simple lists, and given this dataset doesn't actually have labeled stances, so any resulting features are weak
 DENY_RE = re.compile(
     r"\b(fake|false|hoax|not true|untrue|lie|lies|lying|debunk\w*|bs|bullshit|"
     r"nonsense|wrong|doubt\w*|unconfirmed|unverified|rumou?rs?|no evidence|photoshop\w*)\b")
@@ -44,6 +45,9 @@ REP_NUM = ["rep_n_replies", "rep_n_users", "rep_frac_question", "rep_frac_deny",
            "rep_first_delay_s", "rep_median_delay_s", "rep_duration_s", "rep_max_depth"]
 
 #extract (just once)
+#unzips the PHEME tarball into pheme_data, skips if it exists
+#the ._ skip thing is to filter out junk files from mac cause they'd break parsing
+
 if not TARBALL.exists() and not EXTRACT_PATH.exists():
     sys.exit(f"Tarball not found: {TARBALL}")
 
@@ -63,18 +67,21 @@ else:
 
 
 # helpers
+
+#returs the full tweet text, long tweets are stored in different fields so
+#extended, full_text, text are all checked
 def get_text(tweet: dict) -> str:
     extended = tweet.get("extended_tweet") or {}
     return (extended.get("full_text", "")
             or tweet.get("full_text", "")
             or tweet.get("text", ""))
 
-
+#opens one .json file and returns it as a python dict
 def read_json(path: Path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-
+# erturns every .json file under a folder (sorted so its repeatable), skippin g the junk ._ files
 def real_json_files(folder: Path):
     return sorted(p for p in folder.rglob("*.json") if not p.name.startswith("._"))
 
@@ -82,6 +89,9 @@ def real_json_files(folder: Path):
 def clean_text(text: str) -> str:
     #Lowercase, but keep the presence of links/mentions/hashtags as tokens
     #instead of deleting them (v1 deleted them, which threw away signal).
+    #Hashtags are off by default though since they often name the event, 
+    #and can hurt testing by causing the moidel to memorize one event
+    #canbe turned on/off with KEEP_HASHTAG_TEXT
     t = text.lower()
     t = re.sub(r"https?://\S+|www\.\S+", " urltoken ", t)
     t = re.sub(r"@\w+", " mentiontoken ", t)
@@ -97,13 +107,14 @@ def parse_time(s):
         return datetime.strptime(s, "%a %b %d %H:%M:%S %z %Y")
     except (TypeError, ValueError):
         return None
-
+#how many levels the reply tree goes (reply to a reply to a reply etc.)
+#Works recursively on the nestted dict from structure.json, empty node is depth 0
 def tree_depth(node) -> int:
     if isinstance(node, dict) and node:
         return 1 + max(tree_depth(v) for v in node.values())
     return 0
 
-
+#Converts a value  to float
 def num(x, default=0.0):
     try:
         return float(x)
@@ -111,6 +122,10 @@ def num(x, default=0.0):
         return default
 
 
+#builds teh numeric features for the source tweet: account size (followers , friends, statuses),
+#verified or not, account age at the time of the tweet, media/link/mention/hashtag counts, length, question/exclamation counts
+#whether its a retweet, and the fraction of letters that are uppeercase
+#missing fields default to 0 so a funky tweet doesn't crash the run
 def source_features(tweet: dict, raw_text: str) -> dict:
     user = tweet.get("user") or {}
     ent = tweet.get("entities") or {}
@@ -135,6 +150,10 @@ def source_features(tweet: dict, raw_text: str) -> dict:
         "src_upper_ratio": (sum(c.isupper() for c in letters) / len(letters)) if letters else 0.0,
     }
 
+#Builds numeric features from a thread's replies and also returns the reply text joined together
+#features: reply count, unique users, fraction ith question marks, fraction matching any of the deny/support words,
+#fraction from verified accounts, mean follower count, and timing of replies (delay between first/median reply and total duration in seconds after the original tweet)
+#a thread with no replies gets all zeros and an empty string
 def reply_features(reply_tweets: list, src_time, structure_depth: int):
 #Returns (numeric feature dict, joined cleaned reply text).
     n = len(reply_tweets)
@@ -162,7 +181,11 @@ def reply_features(reply_tweets: list, src_time, structure_depth: int):
         feats["rep_median_delay_s"] = float(np.median(delays))
         feats["rep_duration_s"] = delays[-1]
     return feats, clean_text(" ".join(raw))
+
 #parse threads
+#goes through every thread folder and builds one row per thread
+#folder layout is event/category/thread_id, so the event and rumor/non-rumor label come from thje path
+#veracity (true/false/unverified) only exists for rumor threads, from annotation.json
 data = []
 source_folders = list(EXTRACT_PATH.rglob("source-tweets")) + list(EXTRACT_PATH.rglob("source-tweet"))
 
@@ -202,6 +225,7 @@ for source_folder in source_folders:
     # reply tree depth from structure.json (0 if missing)
     depth = 0
     structure_file = thread_folder / "structure.json"
+    #the -1 here is because the top level is teh source tweet itself, not a reply
     if structure_file.exists():
         try:
             depth = max(0, tree_depth(read_json(structure_file)) - 1)
@@ -224,6 +248,7 @@ for source_folder in source_folders:
     row.update(rep_feats)
     data.append(row)
 
+#Writes pheme_threads.csv, which 460-Model_mk2.py reads, Column order is fixed here.
 out_path = Path(__file__).parent / "pheme_threads.csv"
 fields = (["event", "thread_id", "label", "label_name", "veracity",
            "source_text", "text", "reply_text"] + SRC_NUM + REP_NUM)
